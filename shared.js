@@ -1,6 +1,5 @@
 export const API = 'https://api.chess.com/pub/puzzle/random';
-export const KEY = 'dailyShuffleV1';
-export const emptyState = () => ({ history: [], api: { nextAt: 0, puzzle: null } });
+export const KEY = 'dailyShuffleCooldownV2';
 
 export function canonicalURL(value) {
   if (typeof value !== 'string') throw new Error('The API returned an invalid puzzle URL.');
@@ -32,13 +31,4 @@ export function cacheDelay(headers, now) {
   const retry = headers.get('retry-after');
   const retryMs = retry ? (/^\d+$/.test(retry) ? Number(retry) * 1000 : Math.max(0, Date.parse(retry) - now) || 0) : 0;
   return Math.max(16000, maxAge ? Math.max(0, Number(maxAge[1]) - age) * 1000 : 0, retryMs);
-}
-
-export const sortedHistory = history => [...history].sort((a, b) => b.visitedAt - a.visitedAt);
-export function recordVisit(history, puzzle, now) {
-  const previous = history.find(item => item.id === puzzle.id);
-  return sortedHistory([{ ...puzzle, visitedAt: now, completed: previous?.completed === true }, ...history.filter(item => item.id !== puzzle.id)]);
-}
-export function dateLabel(date) {
-  return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }).format(new Date(date + 'T00:00:00Z'));
 }
