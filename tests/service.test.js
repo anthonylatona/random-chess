@@ -1,113 +1,87 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createService } from '../service.js';
-import { parsePuzzle, canonicalURL, cacheDelay, KEY } from '../shared.js';
+import { canonicalURL, randomPuzzleURL, ARCHIVE_START } from '../shared.js';
 
 globalThis.chrome = { runtime: { getURL: path => 'chrome-extension://test/' + path } };
 const sender = { url: 'chrome-extension://test/popup.html' };
-const fixture = { title: 'Tactical Opportunity', url: 'https://www.chess.com/daily/2009-02-20', publish_time: 1235116800 };
-function setup(fetcher) {
-  let clock = Date.now(), calls = 0;
-  const data = {}, opened = [];
-  const deps = {
-    storage: { get: async () => structuredClone(data), set: async values => Object.assign(data, structuredClone(values)) },
-    tabs: { create: async args => opened.push(args), update: async (id, args) => opened.push({ id, ...args }) },
-    now: () => clock,
-    fetcher: async (...args) => { calls++; return fetcher ? fetcher(...args) : new Response(JSON.stringify(fixture)); }
-  };
-  return { dispatch: createService(deps), deps, data, opened, advance: ms => { clock += ms; }, calls: () => calls };
+const now = Date.parse('2026-12-06T12:00:00Z');
+const day = 86400000;
+function setup(random = Math.random) {
+  const opened = [];
+  const tabs = { create: async args => opened.push(args), update: async (id, args) => opened.push({ id, ...args }) };
+  return { dispatch: createService({ tabs, now: () => now, random }), tabs, opened };
 }
-test('parses API response and validates daily puzzle URLs', () => {
-  assert.equal(parsePuzzle({ ...fixture, url: fixture.url + '?x=1#foo' }).url, fixture.url);
+test('selects only dated HTTPS puzzle URLs between the archive start and yesterday', () => {
+  assert.equal(randomPuzzleURL({ now, random: () => 0 }), 'https://www.chess.com/daily/' + ARCHIVE_START);
+  assert.equal(randomPuzzleURL({ now, random: () => 1 - Number.EPSILON }), 'https://www.chess.com/daily/2026-12-05');
+  for (let i = 0; i < 10000; i++) {
+    const url = randomPuzzleURL({ now });
+    assert.equal(canonicalURL(url), url);
+    assert.ok(url.slice(-10) >= ARCHIVE_START && url.slice(-10) < '2026-12-06');
+  }
+});
+test('every archive date has one slot, including leap days', () => {
+  const count = (Date.parse('2026-12-06T00:00:00Z') - Date.parse(ARCHIVE_START + 'T00:00:00Z')) / day;
+  const urls = new Set();
+  for (let i = 0; i < count; i++) urls.add(randomPuzzleURL({ now, random: () => (i + 0.5) / count }));
+  assert.equal(urls.size, count);
+  assert.ok(urls.has('https://www.chess.com/daily/2024-02-29'));
+});
+test('excludes the current puzzle at the start, middle and end without retries', () => {
+  for (const date of [ARCHIVE_START, '2020-07-04', '2026-12-05']) {
+    const currentURL = `https://www.chess.com/daily/${date}`;
+    for (let i = 0; i < 1000; i++) {
+      assert.notEqual(randomPuzzleURL({ now, currentURL, random: () => i / 1000 }), currentURL);
+    }
+  }
+});
+test('invalid or undated current URLs do not affect the random selection', () => {
+  for (const currentURL of [undefined, 'https://www.chess.com/daily', 'https://evil.test/daily/2020-01-01', 'https://www.chess.com/daily/2026-12-06']) {
+    assert.equal(randomPuzzleURL({ now, currentURL, random: () => 0 }), 'https://www.chess.com/daily/' + ARCHIVE_START);
+  }
+});
+test('rejects unsafe navigation URLs and invalid dates', () => {
   for (const url of ['javascript:alert(1)', 'https://www.chess.com.evil.test/daily/2009-02-20', 'http://www.chess.com/daily/2009-02-20', 'https://www.chess.com/play', 'https://user@www.chess.com/daily/2009-02-20', 'https://www.chess.com/daily/2024-02-30', 'https://www.chess.com:444/daily/2009-02-20']) assert.throws(() => canonicalURL(url));
-  for (const data of [null, {}, { ...fixture, publish_time: '123' }]) assert.throws(() => parsePuzzle(data));
+  for (const random of [() => 1, () => -1, () => NaN]) assert.throws(() => randomPuzzleURL({ now, random }));
+  assert.throws(() => randomPuzzleURL({ now: NaN }));
 });
-test('regression: old visited history cannot block opening the same random puzzle repeatedly', async () => {
-  const s = setup();
-  s.data.dailyShuffleV1 = { history: [{ ...fixture, id: fixture.url, completed: true }], api: { nextAt: Date.now() + 9999999, puzzle: fixture } };
-  for (let i = 0; i < 3; i++) {
-    const result = await s.dispatch({ type: 'random' }, sender);
-    assert.equal(result.ok, true); assert.equal(result.repeat, undefined);
-    assert.equal(s.opened[i].url, fixture.url);
-    s.advance(17000);
-  }
-  assert.equal(s.calls(), 3);
-  assert.equal(typeof s.data[KEY], 'number');
-  assert.deepEqual(Object.keys(s.data).sort(), ['dailyShuffleV1', KEY].sort());
+test('repeated clicks open immediately, without an API, storage or cooldown', async () => {
+  let step = 0;
+  const s = setup(() => (step++ % 100) / 100);
+  for (let i = 0; i < 100; i++) assert.equal((await s.dispatch({ type: 'random' }, sender)).ok, true);
+  assert.equal(s.opened.length, 100);
+  assert.equal(new Set(s.opened.map(item => item.url)).size, 100);
 });
-test('cooldown prevents cached navigation and another request, then resets', async () => {
-  const s = setup();
-  const first = await s.dispatch({ type: 'random' }, sender);
-  assert.equal(first.ok, true); assert.ok(first.retryAt > Date.now());
-  const second = await s.dispatch({ type: 'random' }, sender);
-  assert.equal(second.ok, false); assert.equal(second.retryAt, first.retryAt);
-  assert.equal(s.calls(), 1); assert.equal(s.opened.length, 1);
-  s.advance(17000);
-  assert.equal((await s.dispatch({ type: 'random' }, sender)).ok, true);
-  assert.equal(s.calls(), 2); assert.equal(s.opened.length, 2);
-});
-test('cooldown survives worker recreation and is available to new popup/page', async () => {
-  const s = setup(); const first = await s.dispatch({ type: 'random' }, sender);
-  const restarted = createService(s.deps);
-  assert.deepEqual(await restarted({ type: 'state' }, sender), { ok: true, retryAt: first.retryAt });
-  assert.equal((await restarted({ type: 'random' }, sender)).ok, false);
-  assert.equal(s.calls(), 1);
-});
-test('after expiry each click fetches and opens the API result without keeping puzzle data', async () => {
-  let data = fixture;
-  const s = setup(() => new Response(JSON.stringify(data)));
-  await s.dispatch({ type: 'random' }, sender); s.advance(17000);
-  data = { ...fixture, url: 'https://www.chess.com/daily/2009-02-21' };
+test('popup avoids its immediately preceding result even when RNG draws the same slot', async () => {
+  const s = setup(() => 0);
   await s.dispatch({ type: 'random' }, sender);
-  assert.equal(s.opened[1].url, data.url);
-  assert.deepEqual(Object.keys(s.data), [KEY]);
-  assert.equal(typeof s.data[KEY], 'number');
+  await s.dispatch({ type: 'random' }, sender);
+  assert.notEqual(s.opened[0].url, s.opened[1].url);
 });
-test('network, HTTP, JSON and malformed URL failures recover after cooldown', async () => {
-  for (const fail of [() => { throw new Error('offline'); }, () => new Response('', { status: 503 }), () => new Response('bad json'), () => new Response(JSON.stringify({ ...fixture, url: 'https://evil.test' }))]) {
-    let failed = true;
-    const s = setup(() => failed ? fail() : new Response(JSON.stringify(fixture)));
-    const result = await s.dispatch({ type: 'random' }, sender);
-    assert.equal(result.ok, false); assert.ok(result.retryAt > Date.now());
-    assert.equal(s.opened.length, 0);
-    await s.dispatch({ type: 'random' }, sender); assert.equal(s.calls(), 1);
-    failed = false; s.advance(17000);
-    assert.equal((await s.dispatch({ type: 'random' }, sender)).ok, true);
-  }
+test('page button changes its own tab and excludes the currently displayed date', async () => {
+  const s = setup(() => 0);
+  const url = `https://www.chess.com/daily/${ARCHIVE_START}`;
+  assert.equal((await s.dispatch({ type: 'random' }, { url, tab: { id: 42 } })).ok, true);
+  assert.equal(s.opened[0].id, 42); assert.notEqual(s.opened[0].url, url);
 });
-test('honors Cache-Control, Age, numeric and HTTP-date Retry-After', () => {
-  const now = Date.now();
-  assert.equal(cacheDelay(new Headers(), now), 16000);
-  assert.equal(cacheDelay(new Headers({ 'cache-control': 'public, max-age=120', age: '30' }), now), 90000);
-  assert.equal(cacheDelay(new Headers({ 'retry-after': '120' }), now), 120000);
-  assert.ok(cacheDelay(new Headers({ 'retry-after': new Date(now + 180000).toUTCString() }), now) > 178000);
-});
-test('429 backoff and in-flight guard prevent simultaneous requests', async () => {
-  let release;
-  const s = setup(() => new Promise(resolve => { release = () => resolve(new Response('', { status: 429, headers: { 'retry-after': '120' } })); }));
-  const first = s.dispatch({ type: 'random' }, sender);
-  assert.match((await s.dispatch({ type: 'random' }, sender)).error, /already/);
-  while (!release) await new Promise(resolve => setImmediate(resolve));
-  release(); assert.match((await first).error, /busy/);
-  const result = await s.dispatch({ type: 'random' }, sender);
-  assert.ok(result.retryAt > Date.now() + 110000); assert.equal(s.calls(), 1);
-});
-test('content button updates its own tab, restricts senders and rejects retired actions', async () => {
-  const s = setup(); const page = { url: fixture.url, tab: { id: 42 } };
-  assert.equal((await s.dispatch({ type: 'random' }, page)).ok, true);
-  assert.equal(s.opened[0].id, 42);
-  assert.equal((await s.dispatch({ type: 'state' }, page)).ok, true);
-  assert.equal((await s.dispatch({ type: 'clear' }, sender)).ok, false);
-  for (const url of ['https://www.chess.com/play', fixture.url + '/evil', 'https://evil.test/daily']) {
+test('rejects unrelated pages, missing messages and retired actions', async () => {
+  const s = setup();
+  for (const url of ['https://www.chess.com/play', 'https://www.chess.com/daily/2020-01-01/evil', 'https://evil.test/daily']) {
     assert.equal((await s.dispatch({ type: 'random' }, { url, tab: { id: 42 } })).ok, false);
   }
+  for (const message of [null, {}, { type: 'clear' }, { type: 'state' }]) assert.equal((await s.dispatch(message, sender)).ok, false);
 });
-test('browser and storage failures produce errors without a stuck busy lock', async () => {
-  const s = setup(); s.deps.tabs.create = async () => { throw new Error('closed'); };
-  assert.match((await s.dispatch({ type: 'random' }, sender)).error, /could not open/);
-  s.deps.tabs.create = async args => s.opened.push(args); s.advance(17000);
+test('concurrent clicks cannot start two navigations', async () => {
+  let release;
+  const s = setup(); s.tabs.create = () => new Promise(resolve => { release = resolve; });
+  const first = s.dispatch({ type: 'random' }, sender);
+  assert.equal((await s.dispatch({ type: 'random' }, sender)).ok, false);
+  release(); assert.equal((await first).ok, true);
+});
+test('navigation failure releases the busy lock for immediate retry', async () => {
+  const s = setup(); s.tabs.create = async () => { throw new Error('Tab closed'); };
+  assert.equal((await s.dispatch({ type: 'random' }, sender)).ok, false);
+  s.tabs.create = async args => s.opened.push(args);
   assert.equal((await s.dispatch({ type: 'random' }, sender)).ok, true);
-  const t = setup(); t.deps.storage.set = async () => { throw new Error('quota'); };
-  assert.equal((await t.dispatch({ type: 'random' }, sender)).ok, false);
-  assert.equal(t.opened.length, 0);
 });

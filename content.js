@@ -15,15 +15,14 @@
   </style><div class="wrap"><button type="button" id="random">Random Daily Puzzle</button><p role="status" aria-live="polite" hidden></p><small>Daily Shuffle · Independent of Chess.com</small></div>`;
   const button = shadow.querySelector('#random');
   const status = shadow.querySelector('p');
-  let busy = false, retryAt = 0;
+  let busy = false;
   async function random() {
-    if (busy || Date.now() < retryAt) return;
+    if (busy) return;
     busy = true; tick();
     status.hidden = false; status.textContent = 'Finding a puzzle…';
     try {
       const result = await chrome.runtime.sendMessage({ type: 'random' });
       if (!result) throw new Error('Reload the page to reconnect to Daily Shuffle.');
-      retryAt = result.retryAt || 0;
       status.textContent = result.ok ? 'Puzzle opened.' : result.error;
     } catch (error) { status.textContent = error.message; }
     finally { busy = false; tick(); }
@@ -42,9 +41,8 @@
     else document.body.append(host);
   }
   function tick() {
-    const seconds = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000));
-    button.disabled = busy || seconds > 0;
-    button.textContent = busy ? 'Finding a puzzle…' : seconds ? `Try another in ${seconds}s` : 'Random Daily Puzzle';
+    button.disabled = busy;
+    button.textContent = busy ? 'Opening a puzzle…' : 'Random Daily Puzzle';
   }
   let scheduled = false;
   new MutationObserver(() => {
@@ -55,16 +53,5 @@
   // Covers history.pushState/replaceState even when they cause no DOM mutation.
   setInterval(() => { mount(); tick(); }, 1000);
   window.addEventListener('popstate', mount);
-  // A new puzzle page sees the same cooldown, instead of offering another cached result.
-  chrome.runtime.sendMessage({ type: 'state' }).then(result => {
-    retryAt = result?.retryAt || 0;
-    tick();
-  }).catch(() => {});
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'session' && changes.dailyShuffleCooldownV2) {
-      retryAt = changes.dailyShuffleCooldownV2.newValue || 0;
-      tick();
-    }
-  });
   mount();
 })();

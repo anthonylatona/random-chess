@@ -1,54 +1,54 @@
 <!doctype html><html lang="en"><meta charset="utf-8"><title>Browser checks</title><body><pre id="result">RUNNING</pre><script type="module">
 import { createService } from '../service.js';
-import { KEY } from '../shared.js';
-const results = [], opened = [], listeners = [];
-const fixture = { title: 'Tactical Opportunity', url: 'https://www.chess.com/daily/2009-02-20', publish_time: 1235116800 };
-const data = { dailyShuffleV1: { history: [{ ...fixture, id: fixture.url }] } };
-let clockOffset = 0, calls = 0;
-const realNow = Date.now;
-window.testNow = () => realNow() + clockOffset;
-window.chrome = { runtime: { getURL: path => location.origin + '/' + path }, storage: { onChanged: { addListener: fn => listeners.push(fn) } } };
-const dispatch = createService({ storage: {
-  get: async () => structuredClone(data),
-  set: async value => { Object.assign(data, structuredClone(value)); for (const fn of listeners) fn({ [KEY]: { newValue: value[KEY] } }, 'session'); }
-}, tabs: { create: async args => opened.push(args), update: async (id, args) => opened.push({ id, ...args }) }, now: testNow, fetcher: async () => { calls++; return new Response(JSON.stringify(fixture)); } });
+const results = [], opened = [];
+let sample = 0;
+window.chrome = { runtime: { getURL: path => location.origin + '/' + path } };
+const tabs = { create: async args => opened.push(args), update: async (id, args) => opened.push({ id, ...args }) };
+const dispatch = createService({ tabs, random: () => ((sample++ % 50) + 0.5) / 50 });
 chrome.runtime.sendMessage = message => dispatch(message, { url: location.origin + '/popup.html' });
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const check = (value, label) => { if (!value) throw new Error(label); results.push('PASS ' + label); };
 async function popup() {
   const frame = document.createElement('iframe'); frame.style = 'width:400px;height:350px;border:0'; document.body.append(frame);
   const html = await (await fetch('../popup.html')).text();
-  frame.srcdoc = html.replace('<head>', '<head><base href="' + location.origin + '/"><script>window.chrome=parent.chrome;Date.now=parent.testNow;<\/script>');
-  await new Promise(resolve => frame.onload = resolve); await pause(150);
+  frame.srcdoc = html.replace('<head>', '<head><base href="' + location.origin + '/"><script>window.chrome=parent.chrome;<\/script>');
+  await new Promise(resolve => frame.onload = resolve); await pause(100);
   return frame;
 }
 try {
   const first = await popup(); const doc = first.contentDocument;
   check(!doc.querySelector('#random').disabled, 'random button starts ready');
   check(doc.querySelectorAll('button').length === 1 && !doc.querySelector('#repeat'), 'popup contains only the random action');
-  doc.querySelector('#random').click(); await pause(150);
-  check(opened[0]?.url === fixture.url, 'previously visited API result opens directly');
-  check(doc.querySelector('#random').disabled && /Try another in/.test(doc.querySelector('#random').textContent), 'success starts visible cooldown');
+  for (let i = 0; i < 8; i++) { doc.querySelector('#random').click(); await pause(30); }
+  check(opened.length === 8 && new Set(opened.map(item => item.url)).size === 8, 'eight rapid clicks open eight random dates without an API');
+  check(!doc.querySelector('#random').disabled && !/countdown|Try another in/i.test(doc.body.textContent), 'no cooldown after opening');
+  check(/^https:\/\/www\.chess\.com\/daily\/\d{4}-\d{2}-\d{2}$/.test(opened[0].url), 'generated URL uses the public dated puzzle route');
   const second = await popup();
-  check(second.contentDocument.querySelector('#random').disabled, 'reopened popup restores cooldown');
-  doc.querySelector('#random').click(); await pause(100);
-  check(opened.length === 1 && calls === 1, 'cooldown prevents repeated requests');
-  clockOffset += 17000; await pause(1200);
-  check(!doc.querySelector('#random').disabled, 'countdown enables the button again');
-  doc.querySelector('#random').click(); await pause(150);
-  check(opened.length === 2 && calls === 2, 'same puzzle opens again without a history prompt');
+  check(!second.contentDocument.querySelector('#random').disabled, 'reopened popup is immediately ready');
+  let release;
+  tabs.create = () => new Promise(resolve => { release = resolve; });
+  doc.querySelector('#random').click(); await pause(30);
+  check(doc.querySelector('#random').disabled && /Opening/.test(doc.querySelector('#random').textContent), 'in-flight navigation shows loading');
+  release(); await pause(30);
+  check(!doc.querySelector('#random').disabled, 'loading ends when navigation completes');
+  tabs.create = async () => { throw new Error('Test navigation failure'); };
+  doc.querySelector('#random').click(); await pause(30);
+  check(/Test navigation failure/.test(doc.querySelector('#status').textContent) && !doc.querySelector('#random').disabled, 'navigation failure shows an error and permits immediate retry');
+  tabs.create = async args => opened.push(args);
+  doc.querySelector('#random').click(); await pause(30);
+  check(opened.length === 9, 'retry succeeds immediately');
   const content = document.createElement('iframe'); document.body.append(content); content.src = 'content-fixture.html';
   await new Promise(resolve => content.onload = resolve);
+  // Give the page fixture a real content-script sender rather than a popup sender.
+  content.contentWindow.chrome = { runtime: { sendMessage: message => dispatch(message, { url: content.contentWindow.location.href.replace(location.origin, 'https://www.chess.com'), tab: { id: 42 } }) } };
   for (let i = 0; i < 2; i++) { const script = content.contentDocument.createElement('script'); script.src = '/content.js'; content.contentDocument.body.append(script); await new Promise(resolve => script.onload = resolve); }
-  await pause(150);
+  await pause(100);
   const root = () => content.contentDocument.querySelector('#daily-shuffle-extension')?.shadowRoot;
   check(content.contentDocument.querySelectorAll('#daily-shuffle-extension').length === 1, 'content script injects only once');
   check(root().querySelectorAll('button').length === 1, 'page button has no repeat action');
-  check(root().querySelector('#random').disabled, 'new puzzle page restores shared cooldown');
-  clockOffset += 17000; await pause(1200);
-  check(!root().querySelector('#random').disabled, 'page button unlocks after countdown');
-  root().querySelector('#random').click(); await pause(150);
-  check(opened.length === 3 && calls === 3 && !/visited/i.test(root().textContent), 'page button opens repeated result directly');
+  root().querySelector('#random').click(); await pause(30);
+  root().querySelector('#random').click(); await pause(30);
+  check(opened.length === 11 && opened.at(-1).id === 42 && opened.at(-1).url !== opened.at(-2).url, 'page clicks navigate its own tab without a cooldown');
   content.contentDocument.querySelector('#daily-shuffle-extension').remove(); await pause(1200);
   check(content.contentDocument.querySelectorAll('#daily-shuffle-extension').length === 1, 'observer restores button after replacement');
   content.contentWindow.history.pushState(null, '', '/play'); await pause(1100);
